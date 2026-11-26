@@ -390,7 +390,7 @@ const DIA3 = ['Dom','Lun','Mar','Mié','Jue','Vie','Sáb'];
 const DIAL = ['domingo','lunes','martes','miércoles','jueves','viernes','sábado'];
 
 const CFG0 = { valorHora:0, horasSem:0, contrato:'indefinido', afp:'Uno', afpPct:10.46, salud:'fonasa', saludPct:7, cesPct:0.6,
-  rNoct:50, rDom:30, rFest:50, rFestDom:45, rNoctDom:20, rExtra:50, extraSuma:true, nIni:'22:00', nFin:'06:00', breakMin:30, cierre:'02:00',
+  rNoct:50, rDom:30, rFest:50, rFestDom:45, rNoctDom:20, rExtra:50, extraSuma:true, nIni:'22:00', nFin:'06:00', breakMin:30, cierre:'02:00', corteMes:'medianoche',
   gratOn:true, gratPct:25, imm:553553, presPct:20, tema:'auto' };
 
 /* ================= Almacenamiento ================= */
@@ -561,11 +561,11 @@ function vacDayMap(list){
 }
 const vacOf = ym => [...vacDayMap()].filter(([f,m])=>f.startsWith(ym) && m>0).map(([f,m])=>({f,m,fin:dt(f,'00:00',1).getTime()}));
 const enVac = f => (D.vac||[]).some(p=>f>=p.desde && f<=p.hasta);
-function tally(shifts, cutoff, fer, vacs){
+function tally(shifts, cutoff, fer, vacs, rng){
   const T={base:0,extra:0,noct:0,dom:0,fest:0,festDom:0,noctDom:0,tot:0,vac:0}, c=D.cfg;
   (vacs||[]).forEach(v=>{ if(v.fin<=cutoff){ T.vac+=v.m; T.tot+=v.m; } });
   shifts.forEach(sh=>{ if(sh.lic) return;
-    minuteKinds(sh,fer).forEach(k=>{ if(k.brk || k.t>=cutoff) return;
+    minuteKinds(sh,fer).forEach(k=>{ if(k.brk || k.t>=cutoff || (rng && (k.t<rng[0] || k.t>=rng[1]))) return;
       T.tot++; if(k.vac){ T.vac++; return; }
       if(k.extra){ T.extra++; if(!c.extraSuma) return; } else T.base++;
       /* Según liquidación real (oct 2026): domingo → domingo 30% (+ nocturno domingo 20% de noche). Festivo en semana → festivo 50% (+ nocturno 50% de noche). Festivo que cae domingo → festivo 50% + festivo domingo 45% (+ nocturno domingo 20% de noche), sin el 30% de domingo. */
@@ -596,18 +596,29 @@ const presOf = ym => D.pres[ym]!==undefined ? D.pres[ym] : true;
 const haberesOf = ym => D.haberes.filter(h=>h.tipo==='mensual' || h.mes===ym);
 const shiftsOf = ym => D.shifts.filter(s=>s.f.slice(0,7)===ym).sort((a,b)=>bounds(a)[0]-bounds(b)[0]);
 function statusOf(sh, now){ if(sh.lic) return 'L'; const [a,b]=bounds(sh); return b<=now?'G':(a<=now?'C':'A'); }
+/* Corte de mes: con 'medianoche', un turno que cruza de un mes a otro se reparte: lo trabajado hasta las 23:59 del último día
+   va al mes que termina y lo trabajado desde las 00:00 del día 1 va al mes siguiente. Con 'inicio', todo el turno va al mes en que empieza. */
+const corteMedianoche = () => D.cfg.corteMes!=='inicio';
+const mesRango = ym => { const [y,m]=ym.split('-').map(Number); return [new Date(y,m-1,1).getTime(), new Date(y,m,1).getTime()]; };
+const ymAdd = (ym,n) => { const [y,m]=ym.split('-').map(Number), d=new Date(y,m-1+n,1); return d.getFullYear()+'-'+pad(d.getMonth()+1); };
+function shiftsPago(ym, lista){
+  const L=lista||D.shifts; if(!corteMedianoche()) return L.filter(s=>s.f.slice(0,7)===ym);
+  const [a,b]=mesRango(ym); return L.filter(s=>{ const [x,y]=bounds(s); return x.getTime()<b && y.getTime()>a; });
+}
+const mesesDe = sh => { const [a,b]=bounds(sh), m1=ymOf(a), m2=ymOf(new Date(b.getTime()-1)); return corteMedianoche() && m2!==m1 ? [m1,m2] : [sh.f.slice(0,7)]; };
 function monthData(ym, now, opts){
   now = now||NOW(); opts=opts||{};
-  const fer=feriadoMap(), all=shiftsOf(ym).filter(s=>!opts.sin || s.id!==opts.sin).concat(opts.mas?[opts.mas]:[]);
+  const fer=feriadoMap(), rng=corteMedianoche()?mesRango(ym):null;
+  const all=shiftsPago(ym, D.shifts.filter(s=>!opts.sin || s.id!==opts.sin).concat(opts.mas?[opts.mas]:[]));
   const hab=haberesOf(ym), pres=opts.pres!==undefined?opts.pres:presOf(ym);
-  const vacs=vacOf(ym), total=payroll(tally(all,Infinity,fer,vacs),hab,pres);
+  const vacs=vacOf(ym), total=payroll(tally(all,Infinity,fer,vacs,rng),hab,pres);
   const started = dt(ym+'-01')<=now;
-  const ganado = started ? payroll(tally(all,now.getTime(),fer,vacs),hab,pres) : payroll(tally([],0,fer),[],false);
+  const ganado = started ? payroll(tally(all,now.getTime(),fer,vacs,rng),hab,pres) : payroll(tally([],0,fer),[],false);
   const work=all.filter(s=>!s.lic);
   return { ym, total, ganado, agendado: total.liq-ganado.liq, nG:work.filter(s=>statusOf(s,now)==='G').length,
     nA:work.filter(s=>statusOf(s,now)!=='G').length, n:work.length };
 }
-function aporte(sh){ const ym=sh.f.slice(0,7); return monthData(ym).total.liq - monthData(ym,null,{sin:sh.id}).total.liq; }
+function aporte(sh){ return mesesDe(sh).reduce((t,ym)=>t+monthData(ym).total.liq-monthData(ym,null,{sin:sh.id}).total.liq,0); }
 function shiftInfo(sh, fer){
   const ks=minuteKinds(sh,fer||feriadoMap()); const o={net:0,night:0,dom:0,extra:0};
   ks.forEach(k=>{ if(k.brk) return; o.net++; if(k.night) o.night++; if(k.dom) o.dom++; if(k.extra) o.extra++; });
@@ -831,6 +842,8 @@ function vLiq(){
   <div class="colA"><div class="row between">${monthPill()}</div>
   <div class="seg c2" role="group" aria-label="Qué incluir"><button data-a="modo" data-m="G" aria-pressed="${UI.modo==='G'}">Solo ganado</button><button data-a="modo" data-m="T" aria-pressed="${UI.modo==='T'}">Ganado + agendado</button></div>
   <label class="card check green" style="padding:10px 14px"><input type="checkbox" id="pres-liq" data-a="pres" ${pres?'checked':''}><span class="label" style="font-size:14px">Incluir bono presentismo (${c.presPct}% horas base)</span></label>
+  ${corteMedianoche()?(()=>{ const [a,b]=mesRango(UI.ym), cr=D.shifts.filter(s=>!s.lic && !s.vac).filter(s=>{ const [x,y]=bounds(s); return (x.getTime()<a&&y.getTime()>a)||(x.getTime()<b&&y.getTime()>b); });
+    return cr.length?`<div class="note">${I.info}<span>${cr.map(s=>{ const [x]=bounds(s), sale=x.getTime()<a; return `El turno del ${labelDia(x)} cruza de mes: aquí cuenta ${sale?'solo desde las 00:00 del día 1':'solo hasta las 00:00 del día 1'}.`; }).join(' ')}</span></div>`:''; })():''}
   <div class="note">${I.info}<span><b>Esto es una aproximación.</b> Unos minutos de diferencia en tu entrada, salida o break, o ajustes de tu empleador, pueden cambiar el monto final. Tu liquidación oficial es la que vale.</span></div>
   </div><div class="colB"><div class="card" style="overflow:hidden">
     <div class="pad small" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 12px;border-bottom:1px solid var(--surf2)">
@@ -883,7 +896,8 @@ function vAjustes(){
   <section class="col gap6"><span class="set-t">Recargos</span><div class="card">
     ${t('Inicio horario nocturno','nIni')}${t('Fin horario nocturno','nFin')}${n('Nocturno','rNoct',1,'%')}${n('Domingo','rDom',1,'%')}${n('Festivo','rFest',1,'%')}${n('Festivo que cae domingo (adicional)','rFestDom',1,'%')}${n('Adicional nocturno domingo','rNoctDom',1,'%')}${n('Hora extra','rExtra',1,'%')}
     ${chk('La hora extra suma además nocturno o domingo','extraSuma')}</div></section>
-  <section class="col gap6"><span class="set-t">Break y cierre</span><div class="card">${n('Duración del break','breakMin',5,'min')}${t('Hora de salida de un cierre','cierre')}</div></section>
+  <section class="col gap6"><span class="set-t">Break y cierre</span><div class="card">${n('Duración del break','breakMin',5,'min')}${t('Hora de salida de un cierre','cierre')}
+    <label class="set-r"><span class="col" style="min-width:0"><span>Turno que cruza fin de mes</span><span class="xs muted">Cómo se reparte el turno del último día</span></span><select data-cfg="corteMes"><option value="medianoche" ${c.corteMes!=='inicio'?'selected':''}>Se reparte a las 00:00</option><option value="inicio" ${c.corteMes==='inicio'?'selected':''}>Todo al mes en que empieza</option></select></label></div></section>
   <section class="col gap6"><span class="set-t">Descuentos</span><div class="card">
     <label class="set-r"><span>AFP</span><select id="cfg-afp" data-cfg="afp">${AFPS.map(([a])=>`<option ${c.afp===a?'selected':''}>${a}</option>`).join('')}</select></label>
     ${n('Cotización AFP total','afpPct',0.01,'%')}
@@ -1043,8 +1057,9 @@ function previewShift(){
     const br=breakRange(d), [a,b]=bounds(d), c=D.cfg;
     const lg=[['base','Hora normal',''],['n','Nocturno','+'+c.rNoct+'%'],['d','Domingo','+'+c.rDom+'%'],['nd','Domingo de noche','+'+c.rDom+'% +'+c.rNoctDom+'%'],['f','Festivo','+'+c.rFest+'%'],['fn','Festivo de noche','+'+c.rFest+'% +'+c.rNoct+'%'],['fs','Festivo en domingo','+'+c.rFest+'% +'+c.rFestDom+'%'],['fsn','Festivo en domingo de noche','+'+c.rFest+'% +'+c.rFestDom+'% +'+c.rNoctDom+'%'],['x','Hora extra','+'+c.rExtra+'%'],['xn','Hora extra nocturna','+'+c.rExtra+'% +'+c.rNoct+'%'],['xd','Hora extra en domingo','+'+c.rExtra+'% +'+c.rDom+'%'],['xnd','Hora extra en domingo de noche','+'+c.rExtra+'% +'+c.rDom+'% +'+c.rNoctDom+'%'],['xf','Hora extra en festivo','+'+c.rExtra+'% +'+c.rFest+'%'],['xfn','Hora extra en festivo de noche','+'+c.rExtra+'% +'+c.rFest+'% +'+c.rNoct+'%'],['xfs','Hora extra en festivo domingo','+'+c.rExtra+'% +'+c.rFest+'% +'+c.rFestDom+'%'],['xfsn','Hora extra en festivo domingo de noche','+'+c.rExtra+'% +'+c.rFest+'% +'+c.rFestDom+'% +'+c.rNoctDom+'%']]
       .filter(x=>cnt[x[0]]).map(([k,l,p])=>`<div class="lg"><span class="row gap8"><i class="k-${k}"></i>${l} <span class="muted">${p}</span></span><span class="num">${fh(hrs(cnt[k]))}</span></div>`).join('');
-    const ym=d.f.slice(0,7), con=monthData(ym,null,{sin:d.id,mas:d}).total.liq, sin=monthData(ym,null,{sin:d.id}).total.liq;
+    const mss=mesesDe(d), con=mss.reduce((t,ym)=>t+monthData(ym,null,{sin:d.id,mas:d}).total.liq,0), sin=mss.reduce((t,ym)=>t+monthData(ym,null,{sin:d.id}).total.liq,0);
     h+=`<div class="card pad col gap10"><div class="row between"><span class="label">Así se pagará</span><span class="small muted">${fh(hrs(ks.filter(k=>!k.brk).length))} netas</span></div>
+      ${mss.length>1?`<span class="xs muted">Cruza de mes: lo trabajado hasta las 00:00 se paga en ${MESES[+mss[0].slice(5)-1].toLowerCase()} y el resto en ${MESES[+mss[1].slice(5)-1].toLowerCase()}.</span>`:''}
       <div class="tl" aria-hidden="true">${segs.map(s=>`<span class="k-${s.c}" style="width:${s.n/ks.length*100}%"></span>`).join('')}</div>
       <div class="row between xs muted num"><span>${hm(a)}</span><span>${br?'break '+hm(br.s)+(br.est?' (estimado)':''):'sin break'}</span><span>${hm(b)}</span></div>
       <div class="col gap6">${lg}</div>
